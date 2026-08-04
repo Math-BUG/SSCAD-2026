@@ -33,6 +33,23 @@ NVCC_PATH="$(command -v nvcc)"
 
 mkdir -p -- "${BUILD_DIR}"
 
+BUILD_LOCK_OWNED=0
+release_build_lock() {
+  if [[ "${BUILD_LOCK_OWNED}" == "1" ]]; then
+    flock -u 7 || true
+    exec 7>&-
+  fi
+}
+trap release_build_lock EXIT
+
+if [[ "${CUML_BASED_BUILD_LOCK_HELD:-0}" != "1" ]]; then
+  command -v flock >/dev/null 2>&1 ||
+    cluster_die 'flock is required to serialize the shared build directory'
+  exec 7>"${BUILD_DIR}/.cluster_build.lock"
+  flock 7
+  BUILD_LOCK_OWNED=1
+fi
+
 cluster_log "source directory: ${CUML_BASED_ROOT}"
 cluster_log "build directory: ${BUILD_DIR}"
 cluster_log "nvcc: ${NVCC_PATH}"

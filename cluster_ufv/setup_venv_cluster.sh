@@ -1,8 +1,14 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+SCRIPT_DIR="$(
+  cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1
+  pwd -P
+)"
+cd -- "${SCRIPT_DIR}"
+
 module --force purge
-read -r -a ufv_modules <<< "${UFV_MODULES:-GCCcore/12.2.0 CUDA/12.6.0}"
+read -r -a ufv_modules <<< "${UFV_MODULES:-GCCcore/13.3.0 CUDA/12.6.0 Python/3.12.3-GCCcore-13.3.0 CMake/3.29.3-GCCcore-13.3.0}"
 if [ "${#ufv_modules[@]}" -eq 0 ]; then
   printf 'UFV_MODULES resolved to an empty module list\n' >&2
   exit 2
@@ -16,6 +22,7 @@ source .venv/bin/activate
 
 python -m pip install --upgrade pip setuptools wheel
 python -m pip install -r requirements_cluster.txt
+python -m pip install -r cuml_based/requirements-test.txt
 
 python - <<'PY'
 import site

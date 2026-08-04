@@ -19,11 +19,17 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
+find_package(CUDAToolkit REQUIRED)
+
 add_library(cuml_based_dbscan_core STATIC
   src/neighborhood.cu
+  src/neighborhood_tiled.cu
+  src/neighborhood_cublas.cu
   src/core_points.cu
   src/connected_components.cu
   src/border_assignment.cu
+  src/packed_levels.cu
+  src/streaming_graph.cu
   src/dbscan_multi.cu
   src/dbscan_single.cu
   src/dbscan_multi_eps.cu
@@ -33,6 +39,7 @@ add_library(cuml_based_dbscan_core STATIC
 target_include_directories(cuml_based_dbscan_core PUBLIC
   "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
+target_link_libraries(cuml_based_dbscan_core PUBLIC CUDA::cublas)
 target_compile_options(cuml_based_dbscan_core PRIVATE
   $<$<COMPILE_LANGUAGE:CUDA>:-O3>
   $<$<COMPILE_LANGUAGE:CUDA>:-lineinfo>
@@ -55,11 +62,11 @@ include(CTest)
 find_package(Python3 COMPONENTS Interpreter QUIET)
 if(BUILD_TESTING AND Python3_Interpreter_FOUND)
   add_test(
-    NAME cuml_based_small_cases
+    NAME cuml_based_cuda_tests
     COMMAND "${Python3_EXECUTABLE}" -m pytest -q
-            "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_small_cases.py"
+            "${CMAKE_CURRENT_SOURCE_DIR}/tests"
   )
-  set_tests_properties(cuml_based_small_cases PROPERTIES
+  set_tests_properties(cuml_based_cuda_tests PROPERTIES
     ENVIRONMENT "DBSCAN_MULTI_BIN=$<TARGET_FILE:cuml_based_dbscan>"
   )
 endif()

@@ -75,6 +75,9 @@ def run_binary(
     *,
     batch_rows: int | None = None,
     config_batch_size: int | None = None,
+    distance_backend: str | None = None,
+    graph_backend: str | None = None,
+    max_graph_mib: float | None = None,
 ) -> BinaryResult:
     executable = binary_path()
     x = np.ascontiguousarray(x, dtype=np.float32)
@@ -101,6 +104,12 @@ def run_binary(
         command += ["--batch-rows", str(batch_rows)]
     if config_batch_size is not None:
         command += ["--config-batch-size", str(config_batch_size)]
+    if distance_backend is not None:
+        command += ["--distance-backend", distance_backend]
+    if graph_backend is not None:
+        command += ["--graph-backend", graph_backend]
+    if max_graph_mib is not None:
+        command += ["--max-graph-mbytes", str(max_graph_mib)]
     completed = subprocess.run(command, text=True, capture_output=True, timeout=120)
     if completed.returncode:
         raise AssertionError(
@@ -135,13 +144,26 @@ def sklearn_reference(x: np.ndarray, eps: float, minpts: int) -> tuple[np.ndarra
     return np.asarray(model.labels_, dtype=np.int32), core
 
 
-def assert_same_partition(actual: np.ndarray, expected: np.ndarray) -> None:
+def partition_scores(actual: np.ndarray, expected: np.ndarray) -> tuple[float, float]:
     metrics = pytest.importorskip("sklearn.metrics")
+    actual = np.asarray(actual)
+    expected = np.asarray(expected)
+    return (
+        float(metrics.adjusted_rand_score(expected, actual)),
+        float(metrics.adjusted_mutual_info_score(expected, actual)),
+    )
+
+
+def assert_same_partition(
+    actual: np.ndarray, expected: np.ndarray
+) -> tuple[float, float]:
     actual = np.asarray(actual)
     expected = np.asarray(expected)
     assert np.array_equal(actual < 0, expected < 0)
     assert len(set(actual[actual >= 0].tolist())) == len(
         set(expected[expected >= 0].tolist())
     )
-    assert metrics.adjusted_rand_score(expected, actual) == pytest.approx(1.0)
-    assert metrics.adjusted_mutual_info_score(expected, actual) == pytest.approx(1.0)
+    ari, ami = partition_scores(actual, expected)
+    assert ari == pytest.approx(1.0)
+    assert ami == pytest.approx(1.0)
+    return ari, ami

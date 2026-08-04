@@ -1,3 +1,5 @@
 numpy
 pytest
 scikit-learn
+pandas
+matplotlib

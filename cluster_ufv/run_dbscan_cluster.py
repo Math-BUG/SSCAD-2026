@@ -40,11 +40,17 @@ DEFAULT_DATASETS = [
     "heterogeneous_blobs_16d",
     "heterogeneous_blobs_20d",
     "heterogeneous_blobs_32d",
+    "heterogeneous_blobs_64d",
+    "heterogeneous_blobs_128d",
+    "heterogeneous_blobs_256d",
     "dense_blobs_2d",
     "dense_blobs_12d",
     "dense_blobs_14d",
     "dense_blobs_16d",
     "dense_blobs_32d",
+    "dense_blobs_64d",
+    "dense_blobs_128d",
+    "dense_blobs_256d",
     "spiral_2d",
     "spiral_12d",
     "spiral_14d",
@@ -61,13 +67,57 @@ DEFAULT_DATASETS = [
 
 IMPLEMENTATION_CHOICES = ("experimental", "cuml_based", "all")
 BENCHMARK_MODES = ("multi_eps", "multi_minpts", "multi_both")
+KERNEL_OUTPUT_RETENTION_MODES = ("none", "multi_minpts")
 TIMING_PHASES = (
     "neighborhood",
     "core_marking",
     "graph_or_union",
     "border_assignment",
 )
-CHECKPOINT_SCHEMA_VERSION = 4
+CHECKPOINT_SCHEMA_VERSION = 9
+
+CUML_BASED_WORKSPACE_FIELDS = (
+    "graph_selection_reason",
+    "batch_rows",
+    "config_batch_size",
+    "num_batches",
+    "nnz",
+    "avg_degree",
+    "estimated_graph_density",
+    "estimated_nnz",
+    "graph_density_sampled_pairs",
+    "graph_density_sampled_edges",
+    "estimated_packed_graph_bytes",
+    "estimated_csr_graph_bytes",
+    "estimated_packed_peak_bytes",
+    "estimated_csr_peak_bytes",
+    "estimated_packed_distance_evaluations",
+    "estimated_csr_distance_evaluations",
+    "estimated_packed_fits",
+    "estimated_csr_fits",
+    "graph_mbytes",
+    "memory_budget_bytes",
+    "workspace_bytes",
+    "distance_tile_rows",
+    "distance_tile_columns",
+    "distance_feature_tile",
+    "distance_workspace_bytes",
+    "edge_level_bytes",
+    "edge_levels_materialized",
+    "fixed_eps_bitset_bytes",
+    "fixed_eps_triangular",
+    "fixed_eps_bitset",
+    "distance_autotune_direct_ms",
+    "distance_autotune_tiled_ms",
+    "distance_autotune_cublas_ms",
+    "distance_autotune_sample_tiles",
+    "distance_autotune_samples_per_candidate",
+    "distance_autotune_cache_hit",
+    "core_limit_bytes",
+    "csr_count_and_sum_ms",
+    "csr_scan_ms",
+    "csr_adjacency_build_ms",
+)
 
 OUTPUT_COLUMNS = [
     "dataset",
@@ -78,6 +128,19 @@ OUTPUT_COLUMNS = [
     "implementations_executed",
     "seed",
     "warmup_cuda",
+    "distance_backend_requested",
+    "distance_backend_resolved_multi_eps",
+    "distance_backend_resolved_multi_minpts",
+    "distance_backend_resolved_multi_both",
+    "graph_backend_requested",
+    "graph_backend_resolved_multi_eps",
+    "graph_backend_resolved_multi_minpts",
+    "graph_backend_resolved_multi_both",
+    *[
+        f"{field}_{mode}"
+        for mode in BENCHMARK_MODES
+        for field in CUML_BASED_WORKSPACE_FIELDS
+    ],
     "cuml_available",
     "gpu_identity",
     "n_eps",
@@ -173,6 +236,55 @@ def selected_implementations(value: str) -> tuple[str, ...]:
     return (value,)
 
 
+def retained_kernel_output_paths(
+    data_dir: Path,
+    dataset: str,
+    n_samples: int,
+    repetition: int,
+    implementation: str,
+    mode: str,
+) -> tuple[Path, Path]:
+    tag = f"{dataset}_{n_samples}_{repetition}_{implementation}_{mode}"
+    return data_dir / f"labels_{tag}.bin", data_dir / f"core_{tag}.bin"
+
+
+def retained_checkpoint_outputs_are_complete(
+    data_dir: Path,
+    dataset: str,
+    n_samples: int,
+    repetition: int,
+    args: argparse.Namespace,
+) -> bool:
+    mode = str(getattr(args, "retain_kernel_output_mode", "none"))
+    if mode == "none":
+        return True
+    if mode != "multi_minpts":
+        raise ValueError(f"Unknown kernel output retention mode: {mode}")
+
+    expected_items = int(args.n_minpts) * int(n_samples)
+    expected_bytes = expected_items * np.dtype(np.int32).itemsize
+    for implementation in selected_implementations(str(args.implementation)):
+        labels_path, core_path = retained_kernel_output_paths(
+            data_dir,
+            dataset,
+            n_samples,
+            repetition,
+            implementation,
+            mode,
+        )
+        try:
+            if (
+                not labels_path.is_file()
+                or not core_path.is_file()
+                or labels_path.stat().st_size != expected_bytes
+                or core_path.stat().st_size != expected_bytes
+            ):
+                return False
+        except OSError:
+            return False
+    return True
+
+
 def stable_fingerprint(payload: dict[str, Any]) -> str:
     serialized = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str)
     return hashlib.sha256(serialized.encode("utf-8")).hexdigest()
@@ -190,6 +302,10 @@ def _run_fingerprint_payload(
         "n_eps": int(args.n_eps),
         "n_minpts": int(args.n_minpts),
         "implementation": str(getattr(args, "implementation", "experimental")),
+        "distance_backend": str(
+            getattr(args, "distance_backend", "auto")
+        ),
+        "graph_backend": str(getattr(args, "graph_backend", "auto")),
         "warmup_cuda": bool(getattr(args, "warmup_cuda", True)),
         "skip_cuml": bool(getattr(args, "skip_cuml", False)),
         "cuml_available": getattr(args, "cuml_available", None),
@@ -198,6 +314,9 @@ def _run_fingerprint_payload(
         "profile_nvprof": bool(getattr(args, "profile_nvprof", False)),
         "validate_kernel_outputs": bool(
             getattr(args, "validate_kernel_outputs", False)
+        ),
+        "retain_kernel_output_mode": str(
+            getattr(args, "retain_kernel_output_mode", "none")
         ),
         "cuda_arch": getattr(args, "cuda_arch", None),
         "runtime_options": {
@@ -408,6 +527,65 @@ def file_identity(path: Path) -> str:
         for chunk in iter(lambda: stream.read(1024 * 1024), b""):
             digest.update(chunk)
     return f"sha256:{digest.hexdigest()}"
+
+
+def experimental_compile_flags(cuda_arch: str) -> list[str]:
+    return [
+        "-O3",
+        "-std=c++17",
+        f"arch=compute_{cuda_arch},code=sm_{cuda_arch}",
+        f"arch=compute_{cuda_arch},code=compute_{cuda_arch}",
+    ]
+
+
+def trusted_experimental_build_metadata(
+    metadata_path: Path,
+    binary_path: Path,
+    source_identity: str,
+    *,
+    requested_arch: str | None,
+    required_nvcc_identity: str | None,
+) -> dict[str, Any] | None:
+    """Return metadata only when it proves that a reusable ELF is compatible."""
+
+    if not metadata_path.is_file() or not binary_path.is_file():
+        return None
+    if os.name != "nt" and not os.access(binary_path, os.X_OK):
+        return None
+    try:
+        candidate = json.loads(metadata_path.read_text(encoding="utf-8"))
+        recorded_arch = str(candidate.get("cuda_arch", ""))
+        if not recorded_arch.isdigit():
+            return None
+        if requested_arch is not None and recorded_arch != requested_arch:
+            return None
+        recorded_nvcc = candidate.get("nvcc_identity")
+        if (
+            required_nvcc_identity is not None
+            and recorded_nvcc != required_nvcc_identity
+        ):
+            return None
+        compile_flags = experimental_compile_flags(recorded_arch)
+        binary_identity = file_identity(binary_path)
+        semantic_identity = stable_fingerprint(
+            {
+                "source": source_identity,
+                "cuda_arch": recorded_arch,
+                "compile_flags": compile_flags,
+                "nvcc": recorded_nvcc,
+            }
+        )
+        if (
+            candidate.get("schema") != 1
+            or candidate.get("binary_identity") != binary_identity
+            or candidate.get("source_identity") != source_identity
+            or candidate.get("compile_flags") != compile_flags
+            or candidate.get("aggregation_identity") != semantic_identity
+        ):
+            return None
+        return candidate
+    except (OSError, ValueError, TypeError, json.JSONDecodeError):
+        return None
 
 
 def numeric_timing(result: dict[str, Any], *keys: str) -> float:
@@ -711,6 +889,9 @@ def run_kernel_cuda(
     nvprof_dir: Path | None,
     implementation: str = "experimental",
     validate_outputs: bool = False,
+    distance_backend: str = "auto",
+    graph_backend: str = "auto",
+    retain_outputs: bool = False,
 ) -> dict[str, Any]:
     n, d = x_matrix.shape
     input_path = data_dir / f"X_{tag}.bin"
@@ -732,7 +913,14 @@ def run_kernel_cuda(
     if implementation == "cuml_based":
         # Compacting root IDs is optional and currently host-side. Benchmarks
         # disable it so every implementation's reported total remains GPU work.
-        base_argv += ["--final-relabel", "0"]
+        base_argv += [
+            "--final-relabel",
+            "0",
+            "--distance-backend",
+            distance_backend,
+            "--graph-backend",
+            graph_backend,
+        ]
 
     if profile_nvprof:
         argv = ["nvprof", "--profile-from-start", "off"] + base_argv
@@ -741,6 +929,7 @@ def run_kernel_cuda(
 
     env = os.environ.copy()
     env["DBSCAN_CUDA_WARMUP"] = "1" if warmup_cuda else "0"
+    completed_successfully = False
     try:
         resultado = subprocess.run(argv, capture_output=True, text=True, timeout=timeout_s, env=env)
         if profile_nvprof:
@@ -791,9 +980,13 @@ def run_kernel_cuda(
             # otherwise retain a large amount of host memory.
             parsed["labels"] = labels
             parsed["core"] = core
+        completed_successfully = True
         return parsed
     finally:
-        for temp_path in (input_path, labels_path, core_path):
+        cleanup_paths = [input_path]
+        if not (retain_outputs and completed_successfully):
+            cleanup_paths.extend((labels_path, core_path))
+        for temp_path in cleanup_paths:
             try:
                 temp_path.unlink(missing_ok=True)
             except OSError as exc:
@@ -849,6 +1042,8 @@ def validate_mode_metadata(
     n_eps: int,
     n_minpts: int,
     warmup_cuda: bool,
+    distance_backend: str = "auto",
+    graph_backend: str = "auto",
 ) -> None:
     expected_n_eps = n_eps if mode in ("multi_eps", "multi_both") else 1
     expected_n_minpts = n_minpts if mode in ("multi_minpts", "multi_both") else 1
@@ -867,6 +1062,8 @@ def validate_mode_metadata(
                 "n_eps": expected_n_eps,
                 "n_minpts": expected_n_minpts,
                 "final_relabel": 0,
+                "distance_backend_requested": distance_backend,
+                "graph_backend_requested": graph_backend,
             }
         )
 
@@ -887,6 +1084,32 @@ def validate_mode_metadata(
             raise RuntimeError(
                 f"Unexpected {key} metadata from {implementation} mode={mode}: "
                 f"expected={expected} got={actual}"
+            )
+
+    if implementation == "cuml_based":
+        resolved = output.get("distance_backend_resolved")
+        if resolved not in ("direct", "tiled", "cublas"):
+            raise RuntimeError(
+                "Invalid distance_backend_resolved metadata from "
+                f"{implementation} mode={mode}: {resolved}"
+            )
+        if distance_backend != "auto" and resolved != distance_backend:
+            raise RuntimeError(
+                "Explicit distance backend was not honored by "
+                f"{implementation} mode={mode}: "
+                f"requested={distance_backend} resolved={resolved}"
+            )
+        resolved_graph = output.get("graph_backend_resolved")
+        if resolved_graph not in ("csr", "packed", "streaming"):
+            raise RuntimeError(
+                "Invalid graph_backend_resolved metadata from "
+                f"{implementation} mode={mode}: {resolved_graph}"
+            )
+        if graph_backend != "auto" and resolved_graph != graph_backend:
+            raise RuntimeError(
+                "Explicit graph backend was not honored by "
+                f"{implementation} mode={mode}: "
+                f"requested={graph_backend} resolved={resolved_graph}"
             )
 
     total_ms = numeric_timing(output, "event_total_ms", "total_ms")
@@ -926,11 +1149,15 @@ def run_implementation_modes(
     }
     outputs: dict[str, dict[str, Any]] = {}
     for mode in BENCHMARK_MODES:
+        retain_outputs = (
+            getattr(args, "retain_kernel_output_mode", "none") == mode
+        )
+        output_tag = f"{tag}_{implementation}_{mode}"
         output = run_kernel_cuda(
             mode,
             x_matrix,
             mode_args[mode],
-            f"{tag}_{implementation}_{mode}",
+            output_tag,
             data_dir,
             cuda_bin,
             args.timeout_kernel_s,
@@ -940,15 +1167,37 @@ def run_implementation_modes(
             args.nvprof_dir if args.profile_nvprof else None,
             implementation=implementation,
             validate_outputs=getattr(args, "validate_kernel_outputs", False),
+            distance_backend=getattr(args, "distance_backend", "auto"),
+            graph_backend=getattr(args, "graph_backend", "auto"),
+            retain_outputs=retain_outputs,
         )
-        validate_mode_metadata(
-            output,
-            implementation,
-            mode,
-            len(eps_values),
-            len(minpts_values),
-            args.warmup_cuda,
-        )
+        try:
+            validate_mode_metadata(
+                output,
+                implementation,
+                mode,
+                len(eps_values),
+                len(minpts_values),
+                args.warmup_cuda,
+                getattr(args, "distance_backend", "auto"),
+                getattr(args, "graph_backend", "auto"),
+            )
+        except Exception:
+            if retain_outputs:
+                for retained_path in (
+                    data_dir / f"labels_{output_tag}.bin",
+                    data_dir / f"core_{output_tag}.bin",
+                ):
+                    try:
+                        retained_path.unlink(missing_ok=True)
+                    except OSError as exc:
+                        print(
+                            f"Warning: failed to remove invalid retained file "
+                            f"{retained_path}: {exc}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+            raise
         outputs[mode] = output
     return outputs
 
@@ -1044,6 +1293,37 @@ def execute_experiment(
         "implementations_executed": ",".join(implementations),
         "seed": int(args.seed),
         "warmup_cuda": bool(args.warmup_cuda),
+        "distance_backend_requested": getattr(args, "distance_backend", "auto"),
+        **{
+            f"distance_backend_resolved_{mode}": (
+                implementation_outputs["cuml_based"][mode][
+                    "distance_backend_resolved"
+                ]
+                if "cuml_based" in implementation_outputs
+                else np.nan
+            )
+            for mode in BENCHMARK_MODES
+        },
+        "graph_backend_requested": getattr(args, "graph_backend", "auto"),
+        **{
+            f"graph_backend_resolved_{mode}": (
+                implementation_outputs["cuml_based"][mode][
+                    "graph_backend_resolved"
+                ]
+                if "cuml_based" in implementation_outputs
+                else np.nan
+            )
+            for mode in BENCHMARK_MODES
+        },
+        **{
+            f"{field}_{mode}": (
+                implementation_outputs["cuml_based"][mode].get(field, np.nan)
+                if "cuml_based" in implementation_outputs
+                else np.nan
+            )
+            for mode in BENCHMARK_MODES
+            for field in CUML_BASED_WORKSPACE_FIELDS
+        },
         "cuml_available": bool(cuml_available),
         "gpu_identity": json.dumps(
             args.gpu_identity, sort_keys=True, separators=(",", ":")
@@ -1230,9 +1510,15 @@ def simplify_results_df(df: pd.DataFrame) -> pd.DataFrame:
         coalesce("n_chamadas_cuml_multi_both", "n_config_grid")
     coalesce("aggregation_fingerprint", "checkpoint_fingerprint")
     coalesce("configuration_fingerprint", "aggregation_fingerprint")
-    for col in OUTPUT_COLUMNS:
-        if col not in df.columns:
-            df[col] = np.nan
+    missing_columns = [col for col in OUTPUT_COLUMNS if col not in df.columns]
+    if missing_columns:
+        df = pd.concat(
+            [
+                df,
+                pd.DataFrame(np.nan, index=df.index, columns=missing_columns),
+            ],
+            axis=1,
+        )
     return df[OUTPUT_COLUMNS]
 
 
@@ -1262,6 +1548,14 @@ def aggregate_results(df_resultados: pd.DataFrame, output_csv: Path) -> pd.DataF
         "D",
         "N",
         "implementation",
+        "distance_backend_requested",
+        "distance_backend_resolved_multi_eps",
+        "distance_backend_resolved_multi_minpts",
+        "distance_backend_resolved_multi_both",
+        "graph_backend_requested",
+        "graph_backend_resolved_multi_eps",
+        "graph_backend_resolved_multi_minpts",
+        "graph_backend_resolved_multi_both",
         "n_eps",
         "n_minpts",
         "aggregation_fingerprint",
@@ -1298,7 +1592,8 @@ def merge_shard_results(
     missing_paths: list[Path] = []
     configuration_fingerprints: set[str] = set()
     for shard_index in range(num_shards):
-        shard_csv = output_dir / f"resultados_brutos_cuml_justo{shard_suffix(shard_index, num_shards)}.csv"
+        suffix = shard_suffix(shard_index, num_shards) if num_shards > 1 else ""
+        shard_csv = output_dir / f"resultados_brutos_cuml_justo{suffix}.csv"
         if shard_csv.exists():
             print("Merging shard:", shard_csv, flush=True)
             frame = simplify_results_df(pd.read_csv(shard_csv))
@@ -1411,6 +1706,24 @@ def parse_args() -> argparse.Namespace:
         default=Path("cuml_based/build/cuml_based_dbscan"),
         help="Prebuilt independent cuML-based DBSCAN executable.",
     )
+    parser.add_argument(
+        "--distance-backend",
+        choices=("auto", "direct", "tiled", "cublas"),
+        default=os.environ.get("DBSCAN_DISTANCE_BACKEND", "auto"),
+        help=(
+            "Distance kernel for cuml_based "
+            "(default: DBSCAN_DISTANCE_BACKEND or auto)."
+        ),
+    )
+    parser.add_argument(
+        "--graph-backend",
+        choices=("auto", "csr", "packed", "streaming"),
+        default=os.environ.get("DBSCAN_GRAPH_BACKEND", "auto"),
+        help=(
+            "Graph materialization strategy for cuml_based "
+            "(default: DBSCAN_GRAPH_BACKEND or auto)."
+        ),
+    )
     parser.add_argument("--notebook", type=Path, default=Path("dbscan_multi_minpoints_multi_eps.ipynb"))
     parser.add_argument(
         "--cuda-source-file",
@@ -1475,6 +1788,15 @@ def parse_args() -> argparse.Namespace:
         help="Read labels/core outputs and validate their shape and core mask.",
     )
     parser.add_argument(
+        "--retain-kernel-output-mode",
+        choices=KERNEL_OUTPUT_RETENTION_MODES,
+        default=os.environ.get("DBSCAN_RETAIN_KERNEL_OUTPUT_MODE", "none"),
+        help=(
+            "Keep validated labels/core files only for the selected mode "
+            "(default: DBSCAN_RETAIN_KERNEL_OUTPUT_MODE or none)."
+        ),
+    )
+    parser.add_argument(
         "--skip-cuml",
         action="store_true",
         default=os.environ.get("DBSCAN_SKIP_CUML", "0") == "1",
@@ -1504,6 +1826,16 @@ def parse_args() -> argparse.Namespace:
             "DBSCAN_IMPLEMENTATION/--implementation must be "
             + ", ".join(IMPLEMENTATION_CHOICES)
         )
+    if args.distance_backend not in ("auto", "direct", "tiled", "cublas"):
+        parser.error(
+            "DBSCAN_DISTANCE_BACKEND/--distance-backend must be "
+            "auto, direct, tiled, or cublas"
+        )
+    if args.graph_backend not in ("auto", "csr", "packed", "streaming"):
+        parser.error(
+            "DBSCAN_GRAPH_BACKEND/--graph-backend must be "
+            "auto, csr, packed, or streaming"
+        )
     if args.n_eps < 1:
         parser.error("--n-eps must be >= 1")
     if args.n_minpts < 1:
@@ -1512,6 +1844,13 @@ def parse_args() -> argparse.Namespace:
         parser.error("--repeticoes must be >= 1")
     if args.skip_cuml and args.require_cuml:
         parser.error("--skip-cuml and --require-cuml are mutually exclusive")
+    if (
+        args.retain_kernel_output_mode != "none"
+        and not args.validate_kernel_outputs
+    ):
+        parser.error(
+            "--retain-kernel-output-mode requires --validate-kernel-outputs"
+        )
     return args
 
 
@@ -1564,6 +1903,8 @@ def main() -> int:
                 "n_eps": args.n_eps,
                 "n_minpts": args.n_minpts,
                 "warmup_cuda": args.warmup_cuda,
+                "distance_backend_requested": args.distance_backend,
+                "graph_backend_requested": args.graph_backend,
                 "cuml_available": not args.skip_cuml,
             },
         )
@@ -1660,18 +2001,22 @@ def main() -> int:
             )
             write_cuda_source(notebook, cuda_src)
         args.experimental_source_identity = file_identity(cuda_src)
-        if not args.no_compile:
-            assert cuda_bin is not None
-            if not args.cuda_arch:
-                raise ValueError(
-                    "Compiling the experimental implementation requires "
-                    "--cuda-arch or DBSCAN_CUDA_ARCH; no GPU architecture is assumed"
-                )
+        if args.cuda_arch:
             args.cuda_arch = str(args.cuda_arch).strip().replace(".", "")
             if not args.cuda_arch.isdigit():
                 raise ValueError(
                     f"Invalid CUDA architecture {args.cuda_arch!r}; use digits such as 80"
                 )
+        elif not args.no_compile:
+            raise ValueError(
+                "Compiling the experimental implementation requires "
+                "--cuda-arch or DBSCAN_CUDA_ARCH; no GPU architecture is assumed"
+            )
+
+        assert cuda_bin is not None
+        cuda_bin = resolve_binary_path(cuda_bin, project_dir, script_dir)
+        trusted_metadata: dict[str, Any] | None = None
+        if not args.no_compile:
             nvcc_version = subprocess.run(
                 ["nvcc", "--version"],
                 capture_output=True,
@@ -1685,9 +2030,22 @@ def main() -> int:
                     "stderr": nvcc_version.stderr,
                 }
             )
-            compile_cuda(cuda_src, cuda_bin, args.cuda_arch)
-        assert cuda_bin is not None
-        cuda_bin = resolve_binary_path(cuda_bin, project_dir, script_dir)
+            assert args.cuda_arch is not None
+            trusted_metadata = trusted_experimental_build_metadata(
+                experimental_build_metadata,
+                cuda_bin,
+                args.experimental_source_identity,
+                requested_arch=args.cuda_arch,
+                required_nvcc_identity=args.nvcc_identity,
+            )
+            if trusted_metadata is None:
+                compile_cuda(cuda_src, cuda_bin, args.cuda_arch)
+            else:
+                print(
+                    "Reusing compatible experimental binary:",
+                    cuda_bin,
+                    flush=True,
+                )
         if not cuda_bin.is_file():
             raise FileNotFoundError(
                 f"Experimental CUDA binary not found: {cuda_bin}. "
@@ -1698,48 +2056,16 @@ def main() -> int:
                 f"Experimental CUDA binary is not executable: {cuda_bin}"
             )
         args.experimental_binary_identity = file_identity(cuda_bin)
-        compile_flags = [
-            "-O3",
-            "-std=c++17",
-            f"arch=compute_{args.cuda_arch},code=sm_{args.cuda_arch}",
-            f"arch=compute_{args.cuda_arch},code=compute_{args.cuda_arch}",
-        ]
         if args.no_compile:
-            trusted_metadata: dict[str, Any] | None = None
-            if experimental_build_metadata.is_file():
-                try:
-                    candidate = json.loads(
-                        experimental_build_metadata.read_text(encoding="utf-8")
-                    )
-                    recorded_arch = str(candidate.get("cuda_arch", ""))
-                    requested_arch = (
-                        str(args.cuda_arch).strip().replace(".", "")
-                        if args.cuda_arch
-                        else recorded_arch
-                    )
-                    recorded_semantic_identity = stable_fingerprint(
-                        {
-                            "source": candidate.get("source_identity"),
-                            "cuda_arch": recorded_arch,
-                            "compile_flags": candidate.get("compile_flags"),
-                            "nvcc": candidate.get("nvcc_identity"),
-                        }
-                    )
-                    if (
-                        candidate.get("schema") == 1
-                        and candidate.get("binary_identity")
-                        == args.experimental_binary_identity
-                        and candidate.get("source_identity")
-                        == args.experimental_source_identity
-                        and recorded_arch == requested_arch
-                        and candidate.get("aggregation_identity")
-                        == recorded_semantic_identity
-                    ):
-                        trusted_metadata = candidate
-                        args.cuda_arch = recorded_arch
-                except (OSError, ValueError, TypeError, json.JSONDecodeError):
-                    trusted_metadata = None
+            trusted_metadata = trusted_experimental_build_metadata(
+                experimental_build_metadata,
+                cuda_bin,
+                args.experimental_source_identity,
+                requested_arch=args.cuda_arch,
+                required_nvcc_identity=None,
+            )
             if trusted_metadata is not None:
+                args.cuda_arch = str(trusted_metadata["cuda_arch"])
                 args.nvcc_identity = trusted_metadata.get("nvcc_identity")
                 args.experimental_aggregation_identity = trusted_metadata[
                     "aggregation_identity"
@@ -1750,9 +2076,15 @@ def main() -> int:
                 args.experimental_aggregation_identity = (
                     args.experimental_binary_identity
                 )
+        elif trusted_metadata is not None:
+            args.experimental_aggregation_identity = trusted_metadata[
+                "aggregation_identity"
+            ]
         else:
             # Per-shard builds can differ only because absolute source paths
             # are embedded in ELF/debug metadata. Source+arch is stable.
+            assert args.cuda_arch is not None
+            compile_flags = experimental_compile_flags(args.cuda_arch)
             args.experimental_aggregation_identity = stable_fingerprint(
                 {
                     "source": args.experimental_source_identity,
@@ -1820,6 +2152,7 @@ def main() -> int:
         erros_ignorados = 0
         fingerprints_ignorados = 0
         parametros_ignorados = 0
+        artefatos_ignorados = 0
         for _, row in df_checkpoint.iterrows():
             try:
                 chave = (str(row["dataset"]), int(row["N"]), int(row["repeticao"]))
@@ -1833,6 +2166,11 @@ def main() -> int:
                 continue
             if not checkpoint_parameter_fingerprint_matches(row, args):
                 parametros_ignorados += 1
+                continue
+            if not retained_checkpoint_outputs_are_complete(
+                data_dir, chave[0], chave[1], chave[2], args
+            ):
+                artefatos_ignorados += 1
                 continue
             if chave in chaves_planejadas and chave not in chaves_ja_feitas:
                 resultados.append(row.to_dict())
@@ -1850,6 +2188,12 @@ def main() -> int:
             print(
                 "Checkpoint rows with missing or inconsistent effective "
                 f"parameter fingerprints will be retried: {parametros_ignorados}",
+                flush=True,
+            )
+        if artefatos_ignorados:
+            print(
+                "Checkpoint rows with missing or incorrectly sized retained "
+                f"kernel outputs will be retried: {artefatos_ignorados}",
                 flush=True,
             )
 
@@ -1886,6 +2230,8 @@ def main() -> int:
                     "implementations_executed": ",".join(implementations),
                     "seed": args.seed,
                     "warmup_cuda": args.warmup_cuda,
+                    "distance_backend_requested": args.distance_backend,
+                    "graph_backend_requested": args.graph_backend,
                     "cuml_available": cuml_available,
                     "n_eps": args.n_eps,
                     "n_minpts": args.n_minpts,

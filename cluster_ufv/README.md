@@ -155,6 +155,19 @@ smoke, validação contra cuML, shards, retomada, logs e consulta de jobs está 
 `cuml_based/docs/cluster_environment.md`. Os jobs prontos ficam em
 `cuml_based/scripts/`; consulte também `cuml_based/README.md`.
 
+Depois de preparar a `.venv` e sincronizar o diretório, o fluxo recomendado
+segue a mesma ideia do `run_dbscan_multi_gpu.slm` do INF-494: submeter apenas
+um arquivo. Não é preciso criar antes jobs separados de smoke, validação ou
+merge. Ele compila uma vez o backend independente, executa smoke e validação
+contra cuML em uma GPU alocada, distribui a rodada entre as GPUs concedidas
+pelo Slurm, retoma checkpoints e agrega os CSVs. O default atual solicita uma
+GPU e executa um shard:
+
+```bash
+cd cuml_based
+sbatch scripts/submit_full_benchmark.sbatch
+```
+
 ## Execucao Completa
 
 Exemplo com varios datasets e tamanhos:
@@ -227,6 +240,8 @@ Depois que os shards terminarem, faca o merge:
 python run_dbscan_cluster.py \
   --output-dir outputs/rodada_shards \
   --num-shards 4 \
+  --distance-backend auto \
+  --graph-backend auto \
   --merge-only
 ```
 
@@ -245,9 +260,10 @@ O runner salva checkpoint apos cada combinacao concluida. A chave logica e:
 dataset + N + repeticao + implementation
 ```
 
-Repita no merge `--implementation`, datasets, tamanhos, repeticoes, `--n-eps`
-e `--n-minpts` quando eles diferirem dos defaults. O merge falha se algum
-shard estiver ausente, parcial ou contiver erros.
+Repita no merge `--implementation`, `--distance-backend`, `--graph-backend`,
+datasets, tamanhos, repeticoes, `--n-eps` e `--n-minpts` quando eles diferirem
+dos defaults. O merge falha se algum shard estiver ausente, parcial ou contiver
+erros.
 
 Ela so e reutilizada quando os fingerprints de configuracao, runner, gerador,
 fontes, executaveis, cardinalidades, warm-up e parametros efetivos tambem
@@ -411,6 +427,8 @@ Parametros mais usados:
 --output-dir            diretorio dos CSVs de saida e checkpoints
 --work-dir              diretorio temporario para binarios e arquivos .bin
 --cuda-arch             arquitetura CUDA usada no nvcc, por exemplo 75, 80, 86
+--distance-backend      auto, direct, tiled ou cublas no binario cuml_based
+--graph-backend         auto, csr, packed ou streaming no binario cuml_based
 --timeout-kernel-s      timeout por chamada ao binario CUDA
 --skip-cuml             pula comparacao com cuML
 --profile-nvprof        salva saida do nvprof
@@ -441,6 +459,8 @@ Para comparar resultados entre maquinas ou execucoes, mantenha constantes:
 - versao do driver NVIDIA;
 - versao de cuML/CuPy;
 - `--cuda-arch`;
+- `--distance-backend` (o valor resolvido tambem fica registrado no CSV);
+- `--graph-backend` (o valor resolvido tambem fica registrado no CSV);
 - datasets, tamanhos e repeticoes;
 - numero de shards e mapeamento dos shards.
 
@@ -495,5 +515,7 @@ Resultados parciais por shard:
 python run_dbscan_cluster.py \
   --output-dir outputs/rodada_shards \
   --num-shards 4 \
+  --distance-backend auto \
+  --graph-backend auto \
   --merge-only
 ```
