@@ -6,9 +6,13 @@ TARGET := $(BUILD_DIR)/cuml_based_dbscan
 SOURCES := \
 	src/main.cu \
 	src/neighborhood.cu \
+	src/neighborhood_tiled.cu \
+	src/neighborhood_cublas.cu \
 	src/core_points.cu \
 	src/connected_components.cu \
 	src/border_assignment.cu \
+	src/packed_levels.cu \
+	src/streaming_graph.cu \
 	src/dbscan_multi.cu \
 	src/dbscan_single.cu \
 	src/dbscan_multi_eps.cu \
@@ -17,6 +21,7 @@ SOURCES := \
 
 NVCCFLAGS ?= -O3 -std=c++17 -lineinfo --expt-relaxed-constexpr
 INCLUDES := -Iinclude
+LDLIBS ?= -lcublas
 
 ifneq ($(MAKECMDGOALS),clean)
 ifeq ($(strip $(CUDA_ARCH)),)
@@ -34,7 +39,7 @@ all: $(TARGET)
 
 $(TARGET): $(SOURCES) $(wildcard include/*.cuh)
 	mkdir -p $(BUILD_DIR)
-	$(NVCC) $(NVCCFLAGS) $(GENCODE) $(INCLUDES) $(SOURCES) -o $(TARGET)
+	$(NVCC) $(NVCCFLAGS) $(GENCODE) $(INCLUDES) $(SOURCES) -o $(TARGET) $(LDLIBS)
 
 clean:
 	$(RM) $(TARGET)

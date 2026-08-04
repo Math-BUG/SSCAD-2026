@@ -57,12 +57,15 @@ mkdir -p -- "${LOG_DIR}" "${RESULT_DIR}"
 
 LOG_FILE="${LOG_DIR}/${RUN_ID}.log"
 STATUS_FILE="${RESULT_DIR}/job_status.txt"
+SOURCE_TREE_SHA256='unset'
 
 finish_job() {
   local status=$?
   trap - EXIT
-  printf 'exit_status=%s\nfinished_at=%s\n' \
-    "${status}" "$(date --iso-8601=seconds 2>/dev/null || date)" >"${STATUS_FILE}"
+  printf 'exit_status=%s\nfinished_at=%s\nsource_tree_sha256=%s\n' \
+    "${status}" \
+    "$(date --iso-8601=seconds 2>/dev/null || date)" \
+    "${SOURCE_TREE_SHA256}" >"${STATUS_FILE}"
   exit "${status}"
 }
 trap finish_job EXIT
@@ -84,6 +87,14 @@ cluster_activate_python
 cluster_configure_cpu_threads
 cluster_require_gpu_job
 PYTHON_PATH="$(cluster_python)"
+SOURCE_TREE_SHA256="$(
+  "${PYTHON_PATH}" "${PROJECT_DIR}/scripts/write_source_manifest.py" \
+    --project-dir "${PROJECT_DIR}" \
+    --output "${RESULT_DIR}/source_manifest.json"
+)"
+[[ "${SOURCE_TREE_SHA256}" =~ ^[0-9a-f]{64}$ ]] ||
+  cluster_die "invalid source tree digest: ${SOURCE_TREE_SHA256}"
+printf 'source_tree_sha256=%s\n' "${SOURCE_TREE_SHA256}"
 
 CHECK_REQUIRE_GPU=1 \
   CHECK_REQUIRE_NVCC=1 \
@@ -92,8 +103,16 @@ CHECK_REQUIRE_GPU=1 \
   bash "${PROJECT_DIR}/scripts/check_cluster_environment.sh" |
   tee "${RESULT_DIR}/environment.txt"
 
+command -v flock >/dev/null 2>&1 ||
+  cluster_die 'flock is required to snapshot the shared build safely'
+mkdir -p -- "${BUILD_DIR}"
+exec 7>"${BUILD_DIR}/.cluster_build.lock"
+flock 7
+
 if [[ "${VALIDATION_SKIP_BUILD:-0}" != "1" ]]; then
   CUML_BASED_BUILD_DIR="${BUILD_DIR}" \
+    CUML_BASED_BUILD_LOCK_HELD=1 \
+    CUML_BASED_BUILD_TARGET=cuml_based_dbscan \
     UFV_PURGE_MODULES=0 \
     bash "${PROJECT_DIR}/scripts/build_cluster_ufv.sh" |
     tee "${RESULT_DIR}/build.log"
@@ -104,11 +123,25 @@ if [[ ! -x "${BINARY}" && -x "${BUILD_DIR}/${CMAKE_BUILD_TYPE:-Release}/cuml_bas
 fi
 [[ -x "${BINARY}" ]] ||
   cluster_die "cuml_based_dbscan is not executable: ${BINARY}"
+
+VALIDATION_BINARY_DIR="${RESULT_DIR}/bin"
+VALIDATION_BINARY="${VALIDATION_BINARY_DIR}/cuml_based_dbscan"
+VALIDATION_BINARY_TEMP="${VALIDATION_BINARY}.tmp.$$"
+mkdir -p -- "${VALIDATION_BINARY_DIR}"
+cp -- "${BINARY}" "${VALIDATION_BINARY_TEMP}"
+chmod 0755 "${VALIDATION_BINARY_TEMP}"
+mv -f -- "${VALIDATION_BINARY_TEMP}" "${VALIDATION_BINARY}"
+BINARY="${VALIDATION_BINARY}"
+flock -u 7
+exec 7>&-
+
 [[ -d "${PROJECT_DIR}/tests" ]] ||
   cluster_die "validation test directory not found: ${PROJECT_DIR}/tests"
+[[ -d "${PROJECT_DIR}/../tests" ]] ||
+  cluster_die "runner test directory not found: ${PROJECT_DIR}/../tests"
 
 "${PYTHON_PATH}" -c \
-  'import cupy, cuml; print("validation dependencies:", cupy.__version__, getattr(cuml, "__version__", "unknown"))'
+  'import cupy, cuml, sklearn; from cuml.cluster import DBSCAN; print("validation dependencies:", cupy.__version__, getattr(cuml, "__version__", "unknown"), sklearn.__version__)'
 
 export CUML_BASED_BINARY="${BINARY}"
 export DBSCAN_MULTI_BIN="${BINARY}"
@@ -125,9 +158,11 @@ else
   read -r -a pytest_extra_args <<<"${VALIDATION_PYTEST_ARGS:-}"
   "${PYTHON_PATH}" -m pytest \
     -q \
+    -o junit_family=xunit1 \
     --junitxml="${RESULT_DIR}/pytest.xml" \
     "${pytest_extra_args[@]}" \
-    "${PROJECT_DIR}/tests"
+    "${PROJECT_DIR}/tests" \
+    "${PROJECT_DIR}/../tests"
 fi
 
 cluster_log "validation outputs: ${RESULT_DIR}"

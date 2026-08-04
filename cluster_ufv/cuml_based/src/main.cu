@@ -32,6 +32,8 @@ namespace {
 
 using dbscan_multi::DeviceBuffer;
 using dbscan_multi::DeviceInput;
+using dbscan_multi::DistanceBackend;
+using dbscan_multi::GraphBackend;
 using dbscan_multi::RunOptions;
 using dbscan_multi::RunResult;
 
@@ -45,7 +47,9 @@ using dbscan_multi::RunResult;
     "  cuml_based_dbscan multi_minpts input labels core N D eps M minPts... [options]\n"
     "  cuml_based_dbscan multi_both input labels core N D E M eps... minPts... [options]\n"
     "options: --batch-rows N --config-batch-size N --max-graph-mbytes MiB\n"
-    "         --memory-fraction F --threads N --final-relabel 0|1 --no-warmup");
+    "         --memory-fraction F --threads N --distance-backend auto|direct|tiled|cublas\n"
+    "         --graph-backend auto|csr|packed|streaming\n"
+    "         --final-relabel 0|1 --no-warmup");
 }
 
 int parse_int(const char* text, const char* name)
@@ -126,7 +130,61 @@ bool environment_warmup_default()
   return std::strcmp(value, "0") != 0;
 }
 
-void apply_environment_options(RunOptions& options)
+DistanceBackend parse_distance_backend(const char* text, const char* name)
+{
+  if (text == nullptr || *text == '\0') {
+    usage_error(std::string{name} + " is empty");
+  }
+  const std::string value{text};
+  if (value == "auto") { return DistanceBackend::kAuto; }
+  if (value == "direct") { return DistanceBackend::kDirect; }
+  if (value == "tiled") { return DistanceBackend::kTiled; }
+  if (value == "cublas") { return DistanceBackend::kCublas; }
+  usage_error(std::string{"invalid value for "} + name + ": " + value +
+              " (expected auto, direct, tiled, or cublas)");
+}
+
+GraphBackend parse_graph_backend(const char* text, const char* name)
+{
+  if (text == nullptr || *text == '\0') {
+    usage_error(std::string{name} + " is empty");
+  }
+  const std::string value{text};
+  if (value == "auto") { return GraphBackend::kAuto; }
+  if (value == "csr") { return GraphBackend::kCsr; }
+  if (value == "packed" || value == "packed_levels") {
+    return GraphBackend::kPacked;
+  }
+  if (value == "streaming") { return GraphBackend::kStreaming; }
+  usage_error(std::string{"invalid value for "} + name + ": " + value +
+              " (expected auto, csr, packed, or streaming)");
+}
+
+bool has_distance_backend_option(int argc, char** argv)
+{
+  for (int index = 1; index < argc; ++index) {
+    const std::string option = argv[index];
+    if (option == "--distance-backend" || option == "--distance_backend") {
+      return true;
+    }
+  }
+  return false;
+}
+
+bool has_graph_backend_option(int argc, char** argv)
+{
+  for (int index = 1; index < argc; ++index) {
+    const std::string option = argv[index];
+    if (option == "--graph-backend" || option == "--graph_backend") {
+      return true;
+    }
+  }
+  return false;
+}
+
+void apply_environment_options(RunOptions& options,
+                               bool apply_distance_backend,
+                               bool apply_graph_backend)
 {
   if (const char* value = std::getenv("DBSCAN_BATCH_ROWS")) {
     options.batch_rows = parse_int(value, "DBSCAN_BATCH_ROWS");
@@ -136,6 +194,18 @@ void apply_environment_options(RunOptions& options)
   }
   if (const char* value = std::getenv("DBSCAN_MAX_GRAPH_MBYTES")) {
     options.max_graph_mib = parse_double(value, "DBSCAN_MAX_GRAPH_MBYTES");
+  }
+  if (apply_distance_backend) {
+    if (const char* value = std::getenv("DBSCAN_DISTANCE_BACKEND")) {
+      options.distance_backend =
+        parse_distance_backend(value, "DBSCAN_DISTANCE_BACKEND");
+    }
+  }
+  if (apply_graph_backend) {
+    if (const char* value = std::getenv("DBSCAN_GRAPH_BACKEND")) {
+      options.graph_backend =
+        parse_graph_backend(value, "DBSCAN_GRAPH_BACKEND");
+    }
   }
 }
 
@@ -166,7 +236,11 @@ Invocation parse_invocation(int argc, char** argv)
   invocation.d           = parse_int(require_argument(6, argc, argv, "D"), "D");
   if (invocation.n < 1 || invocation.d < 1) { usage_error("N and D must both be >= 1"); }
   invocation.warmup      = environment_warmup_default();
-  apply_environment_options(invocation.options);
+  const bool graph_backend_on_cli = has_graph_backend_option(argc, argv);
+  apply_environment_options(
+    invocation.options,
+    !has_distance_backend_option(argc, argv),
+    !graph_backend_on_cli);
 
   int next = 7;
   if (invocation.mode == "seq") {
@@ -236,6 +310,14 @@ Invocation parse_invocation(int argc, char** argv)
         parse_double(value("memory fraction"), "memory fraction");
     } else if (option == "--threads") {
       invocation.options.threads = parse_int(value("threads"), "threads");
+    } else if (option == "--distance-backend" ||
+               option == "--distance_backend") {
+      invocation.options.distance_backend =
+        parse_distance_backend(value("distance backend"), "distance backend");
+    } else if (option == "--graph-backend" ||
+               option == "--graph_backend") {
+      invocation.options.graph_backend =
+        parse_graph_backend(value("graph backend"), "graph backend");
     } else if (option == "--final-relabel" || option == "--final_relabel") {
       const int enabled = parse_int(value("final relabel"), "final relabel");
       if (enabled != 0 && enabled != 1) { usage_error("final relabel must be 0 or 1"); }
@@ -254,6 +336,9 @@ Invocation parse_invocation(int argc, char** argv)
           invocation.requested_backend != "cuml_like" &&
           invocation.requested_backend != "cuml_based_csr") {
         usage_error("the independent implementation supports only its CSR backend");
+      }
+      if (!graph_backend_on_cli) {
+        invocation.options.graph_backend = GraphBackend::kCsr;
       }
     } else if (option == "--counts-output" || option == "--counts_output") {
       invocation.counts_path = value("counts output");
@@ -308,8 +393,14 @@ void print_result(const Invocation& invocation, const RunResult& result)
     clusters_total += static_cast<std::int64_t>(clusters.size());
   }
 
+  const int configuration_batch_size =
+    result.workspace.configuration_batch_size > 0
+      ? result.workspace.configuration_batch_size
+      : groups;
   const int num_batches =
-    1 + (groups - 1) / result.workspace.configuration_batch_size;
+    1 + (groups - 1) / configuration_batch_size;
+  const char* resolved_graph_backend =
+    dbscan_multi::graph_backend_name(result.workspace.graph_backend);
   std::cout << std::fixed << std::setprecision(6)
             << "implementation=cuml_based"
             << " mode=" << invocation.mode
@@ -318,8 +409,28 @@ void print_result(const Invocation& invocation, const RunResult& result)
             << " d=" << result.n_cols
             << " n_eps=" << result.n_eps
             << " n_minpts=" << result.n_minpts
-            << " backend=cuml_based_csr"
+            << " backend=cuml_based_" << resolved_graph_backend
             << " requested_backend=" << invocation.requested_backend
+            << " graph_backend_requested="
+            << dbscan_multi::graph_backend_name(
+                 invocation.options.graph_backend)
+            << " graph_backend_resolved=" << resolved_graph_backend
+            << " graph_selection_reason="
+            << dbscan_multi::graph_selection_reason_name(
+                 result.workspace.graph_selection_reason)
+            << " distance_backend_requested="
+            << dbscan_multi::distance_backend_name(
+                 invocation.options.distance_backend)
+            << " distance_backend_resolved="
+            << dbscan_multi::distance_backend_name(
+                 result.workspace.distance_backend)
+            << " distance_tile_rows=" << result.workspace.distance_tile_rows
+            << " distance_tile_columns="
+            << result.workspace.distance_tile_columns
+            << " distance_feature_tile="
+            << result.workspace.distance_feature_tile
+            << " distance_workspace_bytes="
+            << result.workspace.distance_workspace_bytes
             << " generic_parameter_path=1"
             << " parameter_order=original"
             << " cuda_warmup=" << (invocation.warmup ? 1 : 0)
@@ -331,6 +442,29 @@ void print_result(const Invocation& invocation, const RunResult& result)
             << " nnz=" << result.workspace.nnz
             << " avg_degree="
             << static_cast<double>(result.workspace.nnz) / result.n_rows
+            << " estimated_graph_density="
+            << result.workspace.estimated_graph_density
+            << " estimated_nnz=" << result.workspace.estimated_nnz
+            << " graph_density_sampled_pairs="
+            << result.workspace.graph_density_sampled_pairs
+            << " graph_density_sampled_edges="
+            << result.workspace.graph_density_sampled_edges
+            << " estimated_packed_graph_bytes="
+            << result.workspace.estimated_packed_graph_bytes
+            << " estimated_csr_graph_bytes="
+            << result.workspace.estimated_csr_graph_bytes
+            << " estimated_packed_peak_bytes="
+            << result.workspace.estimated_packed_peak_bytes
+            << " estimated_csr_peak_bytes="
+            << result.workspace.estimated_csr_peak_bytes
+            << " estimated_packed_distance_evaluations="
+            << result.workspace.estimated_packed_distance_evaluations
+            << " estimated_csr_distance_evaluations="
+            << result.workspace.estimated_csr_distance_evaluations
+            << " estimated_packed_fits="
+            << (result.workspace.estimated_packed_fits ? 1 : 0)
+            << " estimated_csr_fits="
+            << (result.workspace.estimated_csr_fits ? 1 : 0)
             << " graph_mbytes="
             << static_cast<double>(result.workspace.graph_bytes) / (1024.0 * 1024.0)
             << " memory_budget_bytes=" << result.workspace.memory_budget_bytes
@@ -339,11 +473,36 @@ void print_result(const Invocation& invocation, const RunResult& result)
             << dbscan_multi::parameter_index_name(result.workspace.edge_level_storage)
             << " edge_level_bytes="
             << dbscan_multi::parameter_index_width(result.workspace.edge_level_storage)
+            << " edge_levels_materialized="
+            << (result.workspace.edge_levels_materialized ? 1 : 0)
+            << " fixed_eps_bitset_bytes="
+            << result.workspace.fixed_eps_bitset_bytes
+            << " fixed_eps_triangular="
+            << (result.workspace.fixed_eps_triangular ? 1 : 0)
+            << " fixed_eps_bitset="
+            << (result.workspace.fixed_eps_bitset ? 1 : 0)
+            << " distance_autotune_direct_ms="
+            << result.workspace.distance_autotune_direct_ms
+            << " distance_autotune_tiled_ms="
+            << result.workspace.distance_autotune_tiled_ms
+            << " distance_autotune_cublas_ms="
+            << result.workspace.distance_autotune_cublas_ms
+            << " distance_autotune_sample_tiles="
+            << result.workspace.distance_autotune_sample_tiles
+            << " distance_autotune_samples_per_candidate="
+            << result.workspace.distance_autotune_samples_per_candidate
+            << " distance_autotune_cache_hit="
+            << (result.workspace.distance_autotune_cache_hit ? 1 : 0)
             << " core_limit_type="
             << dbscan_multi::parameter_index_name(result.workspace.core_limit_storage)
             << " core_limit_bytes="
             << dbscan_multi::parameter_index_width(result.workspace.core_limit_storage)
             << " neighborhood_ms=" << result.timings.neighborhood_ms
+            << " csr_count_and_sum_ms="
+            << result.timings.csr_count_and_sum_ms
+            << " csr_scan_ms=" << result.timings.csr_scan_ms
+            << " csr_adjacency_build_ms="
+            << result.timings.csr_adjacency_build_ms
             << " core_marking_ms=" << result.timings.core_marking_ms
             << " graph_or_union_ms=" << result.timings.graph_or_union_ms
             << " border_assignment_ms=" << result.timings.border_assignment_ms

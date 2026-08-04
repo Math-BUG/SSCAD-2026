@@ -11,6 +11,16 @@ used only as a correctness/performance baseline by tests and benchmarks.
 
 This inventory describes technical provenance; it is not legal advice.
 
+## License scope
+
+The independently written implementation and supporting material under
+`cluster_ufv/cuml_based/` are distributed under the Apache License 2.0; see
+`LICENSE` in this directory. That license declaration does not relicense the
+inherited experimental implementation at
+`cluster_ufv/dbscan_multi_baixo_nivel.cu`. The source repository did not
+declare a license for that file, so it remains separately identified as
+source/reference material and is not claimed here as Apache-licensed code.
+
 ## Initial source repository
 
 The SSCAD 2026 working tree was initialized from
@@ -55,7 +65,7 @@ and make the listed changes:
 | `include/dbscan_common.cuh`, `include/dbscan_multi.cuh`, `include/internal.cuh` | Public API and runner contracts above | New API for runtime-sized `eps`/`minPts` vectors, one GPU, `float32` and `int32`; no `raft::handle_t` or cuML class extension. |
 | `include/workspace.cuh` | `dbscan.cuh::compute_batch_size`, `dbscanFitImpl`, and `runner.cuh` workspace partition | Independent checked-size/RAII allocation using CUDA Runtime instead of `rmm::device_uvector`; accounts for multiparameter buffers. |
 | `include/parameter_grid.cuh` | Single `eps`/`min_pts` API semantics | New runtime-generic sorting, validation and original-order mapping; no fixed parameter cardinality. |
-| `src/neighborhood.cu` | `vertexdeg/algo.cuh`, `adjgraph/algo.cuh` and the cuVS primitive below | Independent brute-force L2-squared implementation; shares each distance across sorted epsilon values and stores CSR at maximum epsilon plus `edge_level`; uses CUDA/CUB instead of cuVS/RAFT/RMM. |
+| `src/neighborhood.cu`, `src/neighborhood_tiled.cu` | `vertexdeg/algo.cuh`, `adjgraph/algo.cuh` and the cuVS primitive below | Independent brute-force L2-squared backends. The direct path is the scalar-row reference; the tiled path independently uses row-owning warps and shared-memory tiles. Both share each distance across sorted epsilon values and store CSR at maximum epsilon plus `edge_level`; neither links cuVS/RAFT/RMM. |
 | `src/core_points.cu` | `corepoints/compute.cuh::CorePoints::compute` | Replaces one boolean mask with runtime-sized `core_limit` over sorted `minPts`; preserves inclusive `degree >= minPts`. |
 | `include/union_find.cuh`, `src/connected_components.cu` | cuML call to `raft::sparse::weak_cc_batched` | Independent atomic Union-Find per configuration/block; replaces RAFT weak connected components and inter-batch label merging. |
 | `src/border_assignment.cu` | Core-filter semantics in RAFT `weak_cc_batched` and cuML merge | New explicit border pass. Border points may adopt a canonical neighboring core root but never connect core components; points without a core neighbor become `-1`. |
@@ -83,8 +93,10 @@ Inspected files:
 - [`cpp/src/neighbors/detail/epsilon_neighborhood.cuh`](https://github.com/rapidsai/cuvs/blob/c9adf11994abd573771e1f92c83afcc65bc2f326/cpp/src/neighbors/detail/epsilon_neighborhood.cuh)
 
 The local neighborhood code preserves the externally visible L2-squared,
-inclusive-threshold and degree semantics, but does not copy the cuVS
-contractions/tile implementation and does not link cuVS.
+inclusive-threshold and degree semantics. Its tiled backend was designed
+independently around row-owning warps, ballots and a padded shared-memory
+transpose; it does not copy the cuVS contractions/kernel implementation and
+does not link cuVS.
 
 ## RAPIDS RAFT
 

@@ -85,21 +85,47 @@ case "${IMPLEMENTATION}" in
     exit 2
     ;;
 esac
+DISTANCE_BACKEND="${DBSCAN_DISTANCE_BACKEND:-auto}"
+case "${DISTANCE_BACKEND}" in
+  auto|direct|tiled|cublas) ;;
+  *)
+    printf 'ERROR: DBSCAN_DISTANCE_BACKEND must be auto, direct, tiled, or cublas\n' >&2
+    exit 2
+    ;;
+esac
+GRAPH_BACKEND="${DBSCAN_GRAPH_BACKEND:-auto}"
+case "${GRAPH_BACKEND}" in
+  auto|csr|packed|streaming) ;;
+  *)
+    printf 'ERROR: DBSCAN_GRAPH_BACKEND must be auto, csr, packed, or streaming\n' >&2
+    exit 2
+    ;;
+esac
+RETAIN_KERNEL_OUTPUT_MODE="${DBSCAN_RETAIN_KERNEL_OUTPUT_MODE:-none}"
+case "${RETAIN_KERNEL_OUTPUT_MODE}" in
+  none|multi_minpts) ;;
+  *)
+    printf 'ERROR: DBSCAN_RETAIN_KERNEL_OUTPUT_MODE must be none or multi_minpts\n' >&2
+    exit 2
+    ;;
+esac
 mkdir -p -- "${OUTPUT_DIR}" "${WORK_DIR}" "${LOG_DIR}"
 
 JOB_TAG="${SLURM_ARRAY_JOB_ID:-${SLURM_JOB_ID}}_${SHARD_INDEX}"
 LOG_FILE="${LOG_DIR}/${JOB_TAG}.log"
 STATUS_FILE="${OUTPUT_DIR}/job_status_shard_${SHARD_INDEX}.txt"
+SOURCE_TREE_SHA256='unset'
 
 finish_job() {
   local status=$?
   trap - EXIT
-  printf 'exit_status=%s\nfinished_at=%s\njob_id=%s\nshard_index=%s\nnum_shards=%s\n' \
+  printf 'exit_status=%s\nfinished_at=%s\njob_id=%s\nshard_index=%s\nnum_shards=%s\nsource_tree_sha256=%s\n' \
     "${status}" \
     "$(date --iso-8601=seconds 2>/dev/null || date)" \
     "${SLURM_JOB_ID}" \
     "${SHARD_INDEX}" \
-    "${NUM_SHARDS}" >"${STATUS_FILE}"
+    "${NUM_SHARDS}" \
+    "${SOURCE_TREE_SHA256}" >"${STATUS_FILE}"
   exit "${status}"
 }
 trap finish_job EXIT
@@ -121,6 +147,14 @@ cluster_activate_python
 cluster_configure_cpu_threads
 cluster_require_gpu_job
 PYTHON_PATH="$(cluster_python)"
+SOURCE_TREE_SHA256="$(
+  "${PYTHON_PATH}" "${PROJECT_DIR}/scripts/write_source_manifest.py" \
+    --project-dir "${PROJECT_DIR}" \
+    --output "${OUTPUT_DIR}/source_manifest_shard_${SHARD_INDEX}.json"
+)"
+[[ "${SOURCE_TREE_SHA256}" =~ ^[0-9a-f]{64}$ ]] ||
+  cluster_die "invalid source tree digest: ${SOURCE_TREE_SHA256}"
+printf 'source_tree_sha256=%s\n' "${SOURCE_TREE_SHA256}"
 CUDA_ARCH="$(cluster_detect_cuda_arch)"
 export CUDA_ARCH
 
@@ -149,18 +183,40 @@ CHECK_REQUIRE_GPU=1 \
   tee "${OUTPUT_DIR}/environment_shard_${SHARD_INDEX}.txt"
 
 if [[ "${IMPLEMENTATION}" != "experimental" ]]; then
+  command -v flock >/dev/null 2>&1 ||
+    cluster_die 'flock is required to snapshot the shared build safely'
+  mkdir -p -- "${BUILD_DIR}"
+  exec 7>"${BUILD_DIR}/.cluster_build.lock"
+  flock 7
+
   if [[ ! -x "${BINARY}" && "${BENCHMARK_BUILD_IF_MISSING:-0}" == "1" ]]; then
     [[ -z "${SLURM_ARRAY_TASK_ID:-}" ]] ||
       cluster_die \
         'BENCHMARK_BUILD_IF_MISSING=1 is unsafe in an array; build once before submitting the shards'
     CUML_BASED_BUILD_DIR="${BUILD_DIR}" \
+      CUML_BASED_BUILD_LOCK_HELD=1 \
       UFV_PURGE_MODULES=0 \
       bash "${PROJECT_DIR}/scripts/build_cluster_ufv.sh" |
       tee "${OUTPUT_DIR}/build_shard_${SHARD_INDEX}.log"
   fi
+  if [[ ! -x "${BINARY}" &&
+        -x "${BUILD_DIR}/${CMAKE_BUILD_TYPE:-Release}/cuml_based_dbscan" ]]; then
+    BINARY="${BUILD_DIR}/${CMAKE_BUILD_TYPE:-Release}/cuml_based_dbscan"
+  fi
   [[ -x "${BINARY}" ]] ||
     cluster_die \
       "prebuilt cuml_based_dbscan not found at ${BINARY}; build once before submitting the array (or set BENCHMARK_BUILD_IF_MISSING=1 for a single non-array job)"
+
+  SHARD_BINARY_DIR="${WORK_DIR}/bin"
+  SHARD_BINARY="${SHARD_BINARY_DIR}/cuml_based_dbscan"
+  SHARD_BINARY_TEMP="${SHARD_BINARY}.tmp.$$"
+  mkdir -p -- "${SHARD_BINARY_DIR}"
+  cp -- "${BINARY}" "${SHARD_BINARY_TEMP}"
+  chmod 0755 "${SHARD_BINARY_TEMP}"
+  mv -f -- "${SHARD_BINARY_TEMP}" "${SHARD_BINARY}"
+  BINARY="${SHARD_BINARY}"
+  flock -u 7
+  exec 7>&-
 fi
 [[ -f "${RUNNER}" ]] ||
   cluster_die "benchmark runner not found: ${RUNNER}"
@@ -174,7 +230,11 @@ runner_args=(
   --shard-index "${SHARD_INDEX}"
 )
 if [[ "${IMPLEMENTATION}" != "experimental" ]]; then
-  runner_args+=(--cuml-based-bin "${BINARY}")
+  runner_args+=(
+    --cuml-based-bin "${BINARY}"
+    --distance-backend "${DISTANCE_BACKEND}"
+    --graph-backend "${GRAPH_BACKEND}"
+  )
 fi
 
 [[ -n "${DBSCAN_DATASETS:-}" ]] &&
@@ -203,8 +263,21 @@ if [[ -n "${DBSCAN_OUTPUT_SUFFIX:-}" ]]; then
 fi
 [[ "${DBSCAN_SKIP_CUML:-0}" == "1" ]] &&
   runner_args+=(--skip-cuml)
-[[ "${DBSCAN_WARMUP_CUDA:-0}" == "1" ]] &&
-  runner_args+=(--warmup-cuda)
+case "${DBSCAN_VALIDATE_KERNEL_OUTPUTS:-0}" in
+  1) runner_args+=(--validate-kernel-outputs) ;;
+  0) ;;
+  *)
+    cluster_die 'DBSCAN_VALIDATE_KERNEL_OUTPUTS must be 0 or 1'
+    ;;
+esac
+runner_args+=(--retain-kernel-output-mode "${RETAIN_KERNEL_OUTPUT_MODE}")
+case "${DBSCAN_WARMUP_CUDA:-1}" in
+  1) runner_args+=(--warmup-cuda) ;;
+  0) runner_args+=(--no-warmup-cuda) ;;
+  *)
+    cluster_die 'DBSCAN_WARMUP_CUDA must be 0 or 1'
+    ;;
+esac
 [[ "${DBSCAN_NO_RESUME:-0}" == "1" ]] &&
   runner_args+=(--no-resume)
 [[ "${DBSCAN_NO_COMPILE:-0}" == "1" ]] &&

@@ -4,6 +4,7 @@
  */
 #pragma once
 
+#include <cuda/atomic>
 #include <cuda_runtime.h>
 
 namespace dbscan_multi {
@@ -11,20 +12,31 @@ namespace detail {
 
 __device__ __forceinline__ int atomic_load_parent(const int* address)
 {
-  // All accesses that can overlap a Union-Find update are atomic. atomicAdd(0)
-  // is supported for int32 on every CUDA architecture in this project's scope.
-  return atomicAdd(const_cast<int*>(address), 0);
+  // A relaxed device-scope load is sufficient because parent links carry no
+  // payload: correctness depends only on observing an atomic value while CAS
+  // monotonically moves roots toward a smaller representative.
+  cuda::atomic_ref<int, cuda::thread_scope_device> parent(
+    *const_cast<int*>(address));
+  return parent.load(cuda::memory_order_relaxed);
 }
 
-__device__ __forceinline__ int find_root(const int* parent, long long base, int point)
+__device__ __forceinline__ int find_root(int* parent, long long base, int point)
 {
+  // Every successful union hooks a larger root below a smaller root.  Parent
+  // values are therefore monotonically non-increasing, which makes concurrent
+  // path splitting safe: a CAS can only shorten a path and can never create a
+  // cycle.  The CAS also avoids racing a hook performed by union_roots.
   int current = point;
-  int next    = atomic_load_parent(parent + base + current);
-  while (next != current) {
+  while (true) {
+    const int next = atomic_load_parent(parent + base + current);
+    if (next == current) { return current; }
+
+    const int grandparent = atomic_load_parent(parent + base + next);
+    if (grandparent != next) {
+      (void)atomicCAS(parent + base + current, next, grandparent);
+    }
     current = next;
-    next    = atomic_load_parent(parent + base + current);
   }
-  return current;
 }
 
 __device__ __forceinline__ void union_roots(int* parent, long long base, int lhs, int rhs)

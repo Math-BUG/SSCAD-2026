@@ -77,9 +77,9 @@ cluster_load_modules() {
     module --force purge
   fi
 
-  # These are the versions present in the historical UFV submission scripts.
-  # Override UFV_MODULES if the site module tree has changed.
-  modules_spec="${UFV_MODULES:-GCCcore/12.2.0 CUDA/12.6.0}"
+  # These versions were confirmed by successful UFV jobs in July 2026.
+  # Override UFV_MODULES if the site module tree changes.
+  modules_spec="${UFV_MODULES:-GCCcore/13.3.0 CUDA/12.6.0 Python/3.12.3-GCCcore-13.3.0 CMake/3.29.3-GCCcore-13.3.0}"
   read -r -a modules <<<"${modules_spec}"
   if (( ${#modules[@]} == 0 )); then
     cluster_die 'UFV_MODULES resolved to an empty list' || return 1

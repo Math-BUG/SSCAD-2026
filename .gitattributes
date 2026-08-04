@@ -1,2 +1,12 @@
-# Auto detect text files and perform LF normalization
-* text=auto
+# Keep every detected text file in LF both in Git and in the working tree.
+# This repository targets Linux/CUDA/Slurm, so Windows core.autocrlf must not
+# rewrite source files or executable scripts to CRLF.
+* text=auto eol=lf
+
+# Be explicit for files executed by Bash and Slurm.
+*.sh text eol=lf
+*.sbatch text eol=lf
+
+# Preserve binary research artifacts byte-for-byte.
+*.pdf binary
+*.xlsx binary

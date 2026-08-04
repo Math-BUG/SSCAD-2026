@@ -56,12 +56,15 @@ mkdir -p -- "${LOG_DIR}" "${RESULT_DIR}"
 
 LOG_FILE="${LOG_DIR}/${RUN_ID}.log"
 STATUS_FILE="${RESULT_DIR}/job_status.txt"
+SOURCE_TREE_SHA256='unset'
 
 finish_job() {
   local status=$?
   trap - EXIT
-  printf 'exit_status=%s\nfinished_at=%s\n' \
-    "${status}" "$(date --iso-8601=seconds 2>/dev/null || date)" >"${STATUS_FILE}"
+  printf 'exit_status=%s\nfinished_at=%s\nsource_tree_sha256=%s\n' \
+    "${status}" \
+    "$(date --iso-8601=seconds 2>/dev/null || date)" \
+    "${SOURCE_TREE_SHA256}" >"${STATUS_FILE}"
   exit "${status}"
 }
 trap finish_job EXIT
@@ -81,3 +84,12 @@ export SMOKE_WORK_DIR="${RESULT_DIR}"
 export SMOKE_REQUIRE_CUML="${SMOKE_REQUIRE_CUML:-1}"
 
 bash "${PROJECT_DIR}/scripts/run_smoke_test.sh"
+SOURCE_TREE_SHA256="$(
+  sed -n \
+    's/^[[:space:]]*"source_tree_sha256":[[:space:]]*"\([0-9a-f]\{64\}\)",\{0,1\}[[:space:]]*$/\1/p' \
+    "${RESULT_DIR}/source_manifest.json"
+)"
+[[ "${SOURCE_TREE_SHA256}" =~ ^[0-9a-f]{64}$ ]] || {
+  printf 'ERROR: smoke source manifest does not contain a valid tree digest\n' >&2
+  exit 2
+}

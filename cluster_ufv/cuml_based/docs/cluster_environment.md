@@ -1,30 +1,29 @@
 # Ambiente do cluster GPU da UFV
 
-Este documento separa fatos encontrados nos arquivos do projeto de informações
-que precisam ser medidas novamente no cluster. A auditoria considerou o checkout
-atual do `SSCAD 2026` e os arquivos históricos provenientes do repositório-fonte
+Este documento separa o ambiente efetivamente observado na UFV de informações
+que precisam ser medidas novamente após mudanças no código. A auditoria
+considerou o checkout atual do `SSCAD 2026` e os arquivos históricos
+provenientes do repositório-fonte
 [`Math-BUG/INF-494`](https://github.com/Math-BUG/INF-494), inclusive os arquivos
 `*.slm` que eram ignorados por `.gitignore`.
 
-## O que foi possível inferir
+## Ambiente confirmado
 
-| Item | Evidência encontrada | Estado |
+| Item | Evidência dos jobs 4710, 4714 e 4720 | Estado |
 |---|---|---|
-| Agendador | `#SBATCH`, `SLURM_JOB_ID`, `SLURM_ARRAY_TASK_ID` e `SLURM_SUBMIT_DIR` nos quatro arquivos `*.slm` anteriores | Slurm confirmado |
-| Extensão dos novos jobs | O requisito pede `.sbatch` para Slurm; `*.slm` também era ignorado pelo repositório | Os novos arquivos usam `.sbatch` |
-| Módulos | Todos os jobs GPU carregavam `GCCcore/12.2.0` e `CUDA/12.6.0` após `module --force purge` | Versões históricas conhecidas; não constituem o catálogo atual de módulos |
-| Ambiente Python | `setup_venv_cluster.sh` cria `cluster_ufv/.venv`; os jobs antigos ativavam `.venv` no diretório de submissão ou no pai | Convenção preservada, com hooks para outro ambiente |
-| Pacotes | `cupy-cuda12x` e `cuml-cu12` em `requirements_cuml_cluster.txt`; NumPy, pandas, scikit-learn e matplotlib no arquivo básico | Instalação de usuário, sem instalação durante o job |
-| Sistema operacional | O README declara Linux x86_64 como alvo e os scripts usam Bash | Distribuição e versão exatas não foram registradas |
-| Python | O README pede Python 3.10 ou versão compatível com RAPIDS | Executável e versão exatos não foram registrados |
-| CUDA Toolkit | Módulo histórico `CUDA/12.6.0` | O caminho real de `nvcc` não foi registrado |
-| Driver, GPU e memória | Os jobs chamavam `nvidia-smi`, mas nenhum log correspondente foi encontrado | Driver, modelo e memória exatos permanecem desconhecidos |
-| Compute capability | O runner e dois jobs antigos usavam `75` como valor padrão | Isso é apenas um default histórico, não confirmação de que a GPU atual seja `sm_75` |
-| Partição e QoS | Os jobs anteriores continham `scientific` e `scientific-qos` | Valores históricos; confirmar antes de reutilizar |
-| Conta/projeto | Nenhuma diretiva `--account` foi encontrada | Desconhecida |
+| Agendador | `sbatch`, `squeue` e `sacct` executados com sucesso | Slurm confirmado |
+| Módulos | `GCCcore/13.3.0 CUDA/12.6.0 Python/3.12.3-GCCcore-13.3.0 CMake/3.29.3-GCCcore-13.3.0` | Defaults atuais dos scripts |
+| Ambiente Python | `/home/es112688/cluster_ufv/.venv/bin/python3` | Python 3.12.3 |
+| Pacotes GPU | CuPy 14.1.1 e cuML 26.06.00 importados no job 4714 | Baseline confirmado |
+| CUDA Toolkit | `/opt/apps/easybuild/software/CUDA/12.6.0/bin/nvcc`, release 12.6, V12.6.20 | Confirmado |
+| GPU e memória | `NVIDIA A100-SXM4-80GB`, 81920 MiB | Confirmado no nó GPU |
+| Driver | `575.57.08` | Confirmado |
+| Compute capability | CuPy informou `80` | Build deve usar `CUDA_ARCH=80` |
+| Partição, conta e QoS | `scientific`, `scientific`, `scientific-qos` | Confirmados nas submissões |
+| Sistema operacional | Ubuntu 22.04.5 LTS, kernel 5.15.0-161, Linux x86_64 e Bash | Confirmado no relatório do job 4714 |
 
-As solicitações históricas abaixo demonstram configurações que já foram
-tentadas, mas não revelam os limites atuais do cluster:
+As solicitações históricas abaixo orientam os recursos, mas não substituem os
+limites publicados pelo cluster:
 
 | Job anterior | GPUs | CPUs | Memória | Tempo | Observação |
 |---|---:|---:|---:|---:|---|
@@ -34,9 +33,11 @@ tentadas, mas não revelam os limites atuais do cluster:
 | Merge | 0 | 2 | 8 GiB | 1 h | somente CPU |
 
 Use `sinfo`, a documentação da UFV ou a equipe administradora para confirmar
-partição, QoS, conta e limites. Os arquivos `.sbatch` deliberadamente não fixam
-esses valores. Memória, CPUs e tempo são fornecidos no comando `sbatch`, pois
-variáveis shell não são expandidas dentro de diretivas `#SBATCH`.
+limites antes de aumentar a rodada. Smoke e validação recebem memória, CPUs e
+tempo no comando `sbatch`. O wrapper completo fixa no próprio arquivo os
+valores já usados pelo fluxo multi-GPU do INF-494: partição/conta/QoS
+`scientific`, uma GPU, 64 CPUs, 512 GiB e 48 horas. O pedido de quatro GPUs
+permanece documentado abaixo apenas como configuração histórica/alternativa.
 
 ## Scripts fornecidos
 
@@ -53,6 +54,14 @@ variáveis shell não são expandidas dentro de diretivas `#SBATCH`.
   uma GPU e grava XML do pytest.
 - `scripts/submit_benchmark.sbatch`: executa um shard por tarefa de array, com
   exatamente uma GPU por tarefa e retomada por checkpoint.
+- `scripts/submit_full_benchmark.sbatch`: caminho recomendado; uma única
+  submissão faz preflight, compila, inicia um worker por GPU alocada e agrega os
+  shards.
+- `scripts/submit_backend_ab.sbatch`: triagem controlada e serial dos cinco
+  braços de grafo/distância nos 11 casos `multi-minPts/N=16000` que perderam
+  para cuML.
+- `scripts/write_source_manifest.py`: registra hashes SHA-256 dos fontes,
+  scripts, testes e runner usados por cada job.
 
 Os defaults novos são relativos a `cluster_ufv/cuml_based`:
 
@@ -71,7 +80,7 @@ para `DBSCAN_WORK_DIR`; não coloque o `output-dir` persistente nele.
 
 | Variável | Uso |
 |---|---|
-| `UFV_MODULES` | Lista de módulos; default histórico: `GCCcore/12.2.0 CUDA/12.6.0` |
+| `UFV_MODULES` | Lista de módulos; default confirmado: `GCCcore/13.3.0 CUDA/12.6.0 Python/3.12.3-GCCcore-13.3.0 CMake/3.29.3-GCCcore-13.3.0` |
 | `UFV_MODULE_HOOK` | Arquivo Bash do usuário que carrega módulos; substitui o default |
 | `UFV_PURGE_MODULES=0` | Preserva módulos já carregados |
 | `UFV_SKIP_MODULES=1` | Só para ambiente já configurado sem Modules/Lmod |
@@ -84,6 +93,9 @@ para `DBSCAN_WORK_DIR`; não coloque o `output-dir` persistente nele.
 | `CUML_BASED_LOGS_DIR` / `CUML_BASED_RESULTS_DIR` | Raízes persistentes alternativas |
 | `DBSCAN_WORK_DIR` | Raiz temporária opcional; o job sempre acrescenta `shard_ÍNDICE` |
 | `DBSCAN_OUTPUT_SUFFIX` | Permitido somente com um shard; arrays usam sufixo único automático |
+| `DBSCAN_DISTANCE_BACKEND` | `auto`, `direct`, `tiled` ou `cublas`; controla apenas o cálculo de distâncias do `cuml_based` |
+| `DBSCAN_GRAPH_BACKEND` | `auto`, `csr`, `packed` ou `streaming`; `auto` estima densidade e memória para escolher a representação |
+| `DBSCAN_PREFLIGHT` | `1` por padrão no wrapper completo; executa smoke e pytest antes dos shards |
 
 `CUDA_ARCH` é detectado primeiro pelo dispositivo lógico 0 do CuPy (que respeita
 `CUDA_VISIBLE_DEVICES`), depois pelo identificador visível consultado com
@@ -111,19 +123,21 @@ module avail GCCcore
 module avail CUDA
 ```
 
-Para reproduzir o ambiente referenciado pelos jobs anteriores:
+Para reproduzir o ambiente confirmado pelo job 4714:
 
 ```bash
 module --force purge
-module load GCCcore/12.2.0
+module load GCCcore/13.3.0
 module load CUDA/12.6.0
+module load Python/3.12.3-GCCcore-13.3.0
+module load CMake/3.29.3-GCCcore-13.3.0
 ```
 
-Se essas versões tiverem sido removidas, defina as versões confirmadas sem
+Se essas versões forem removidas, defina as versões disponíveis sem
 editar os scripts:
 
 ```bash
-export UFV_MODULES='GCCcore/<versao-confirmada> CUDA/<versao-confirmada>'
+export UFV_MODULES='GCCcore/<versao> CUDA/<versao> Python/<versao> CMake/<versao>'
 ```
 
 ### 2. Criar ou ativar o ambiente
@@ -135,9 +149,11 @@ precisar de acesso ao índice de pacotes:
 cd "$REPO_ROOT/cluster_ufv"
 DBSCAN_INSTALL_CUML=1 bash setup_venv_cluster.sh
 source .venv/bin/activate
-python -m pip install -r cuml_based/requirements-test.txt
 python -c "import cupy, cuml, pytest; print(cupy.__version__, cuml.__version__)"
 ```
+
+`setup_venv_cluster.sh` instala tanto os requisitos do runner quanto os da
+suíte pytest.
 
 Não execute `pip install` em nós de computação. Se a instalação local usar
 outro ambiente:
@@ -167,26 +183,18 @@ silenciosamente outra arquitetura.
 
 ### 4. Configurar argumentos específicos do site
 
-Partição, conta e QoS são opcionais neste bloco: se ficarem vazias, Slurm usa
-os defaults da conta do usuário.
+Os jobs 4710, 4714 e 4720 confirmaram os valores abaixo. Se a política da UFV
+mudar, ajuste-os antes de submeter:
 
 ```bash
-export UFV_PARTITION=''
-export UFV_ACCOUNT=''
-export UFV_QOS=''
+export UFV_PARTITION=scientific
+export UFV_ACCOUNT=scientific
+export UFV_QOS=scientific-qos
 
 SBATCH_SITE_ARGS=()
 if [[ -n "$UFV_PARTITION" ]]; then SBATCH_SITE_ARGS+=(--partition="$UFV_PARTITION"); fi
 if [[ -n "$UFV_ACCOUNT" ]]; then SBATCH_SITE_ARGS+=(--account="$UFV_ACCOUNT"); fi
 if [[ -n "$UFV_QOS" ]]; then SBATCH_SITE_ARGS+=(--qos="$UFV_QOS"); fi
-```
-
-Depois de confirmar que os valores históricos ainda são válidos, eles podem ser
-informados como:
-
-```bash
-export UFV_PARTITION=scientific
-export UFV_QOS=scientific-qos
 ```
 
 ### 5. Compilar
@@ -310,7 +318,159 @@ A dependência `afterok` também evita que smoke e validação configurem o mesm
 `build/` simultaneamente. A validação só entra na fila de execução depois que o
 smoke e seu build terminarem com sucesso.
 
-### 9. Submeter benchmarks por shards
+### 9. Submeter o benchmark completo com um único script
+
+O fluxo recomendado replica o `run_dbscan_multi_gpu.slm` do projeto
+`INF-494`, atualizado para o SSCAD. A partir de `cluster_ufv/cuml_based`, basta:
+
+```bash
+sbatch scripts/submit_full_benchmark.sbatch
+```
+
+Não é necessário exportar a grade, montar um array nem executar o merge
+manualmente. O script:
+
+1. solicita uma GPU por default (ou uma GPU por shard quando o pedido é
+   sobrescrito explicitamente no `sbatch`);
+2. carrega os módulos validados da UFV;
+3. compila o binário `cuml_based` uma única vez;
+4. executa smoke e validação contra cuML em uma GPU alocada;
+5. inicia um shard retomável por GPU;
+6. espera todos os shards;
+7. executa o `--merge-only` com a mesma configuração;
+8. valida a estrutura das saídas dos kernels durante a rodada;
+9. termina com erro se o preflight, um shard, a integridade dos fontes ou o
+   merge falhar.
+
+Os defaults da rodada estão concentrados no próprio arquivo:
+
+```text
+DBSCAN_RUN_ID=benchmark_completo
+DBSCAN_IMPLEMENTATION=all
+DBSCAN_DISTANCE_BACKEND=auto
+DBSCAN_GRAPH_BACKEND=auto
+DBSCAN_N_POINTS=4000,16000
+DBSCAN_REPETICOES=3
+DBSCAN_N_EPS=3
+DBSCAN_N_MINPTS=4
+DBSCAN_SEED=42
+DBSCAN_NUM_SHARDS=quantidade de GPUs visíveis
+DBSCAN_PREFLIGHT=1
+DBSCAN_VALIDATE_KERNEL_OUTPUTS=1
+```
+
+Consulta:
+
+```bash
+squeue -j JOB_ID
+sacct -j JOB_ID \
+  --format=JobID,JobName,AllocTRES,MaxRSS,Elapsed,State,ExitCode
+tail -f "logs/benchmark/benchmark_completo/JOB_ID_0.log"
+```
+
+Ao final, o próprio job cria:
+
+```text
+results/benchmark/benchmark_completo/resultados_brutos_cuml_justo.csv
+results/benchmark/benchmark_completo/resultados_agregados_cuml_justo.csv
+results/benchmark/benchmark_completo/job_status.txt
+results/benchmark/benchmark_completo/source_manifest.json
+results/benchmark/benchmark_completo/source_manifest_pre_workers.json
+results/benchmark/benchmark_completo/source_manifest_post_workers.json
+results/benchmark/benchmark_completo/preflight/JOB_ID/smoke/smoke_report.json
+results/benchmark/benchmark_completo/preflight/JOB_ID/pytest.xml
+```
+
+Se houver interrupção, submeta o mesmo arquivo novamente. Como o
+`DBSCAN_RUN_ID` é estável e `DBSCAN_NO_RESUME=0`, os checkpoints compatíveis
+são reutilizados. O arquivo `job_status.txt` informa `RUNNING`, `COMPLETED` ou
+`FAILED`; um lock impede dois jobs de escreverem simultaneamente no mesmo
+`RUN_ID`. Para uma rodada independente:
+
+```bash
+export DBSCAN_RUN_ID=benchmark_completo_2
+sbatch --export=ALL scripts/submit_full_benchmark.sbatch
+```
+
+Exporte primeiro qualquer variável com lista separada por vírgulas
+(`DBSCAN_DATASETS`, `DBSCAN_N_POINTS`) e use apenas `--export=ALL`; não coloque
+essas listas diretamente na opção `--export` do Slurm. O wrapper deve ser
+submetido como job normal, nunca com `--array`.
+
+### 9.1 A/B controlado dos backends nos 11 casos perdedores
+
+Antes de alterar a heurística `auto`, meça os backends sobre a mesma entrada e
+na mesma A100. O wrapper dedicado fixa os 11 datasets em que o benchmark
+original perdeu para cuML em `multi-minPts/N=16000` e executa os cinco braços
+serialmente:
+
+| Braço | Grafo solicitado | Distância solicitada |
+|---|---|---|
+| `auto` | `auto` | `auto` |
+| `packed` | `packed` | `auto` |
+| `csr` | `csr` | `auto` |
+| `streaming` | `streaming` | `auto` |
+| `csr+tiled` | `csr` | `tiled` |
+
+Submissão recomendada:
+
+```bash
+cd "$REPO_ROOT/cluster_ufv/cuml_based"
+export DBSCAN_AB_RUN_ID=backend_ab_11cases_v1
+export DBSCAN_AB_REPETICOES=5
+AB_JOB_ID="$(
+  sbatch --parsable --export=ALL scripts/submit_backend_ab.sbatch
+)"
+AB_JOB_ID="${AB_JOB_ID%%;*}"
+echo "$AB_JOB_ID"
+```
+
+O script solicita uma GPU, 16 CPUs, 128 GiB e 24 horas. Ele recusa arrays,
+mais de uma GPU visível e, por padrão, qualquer GPU que não seja A100. O build,
+binário congelado, seed, datasets, parâmetros e alocação são comuns aos cinco
+braços. Há smoke/pytest antes das medições e validação estrutural das saídas em
+cada execução. `DBSCAN_AB_REPETICOES` deve ser um inteiro positivo; cinco é o
+default de triagem e dez pode ser usado para confirmação.
+
+Acompanhe a execução pelo status raiz, que informa também o braço atual:
+
+```bash
+squeue -j "$AB_JOB_ID"
+sacct -j "$AB_JOB_ID" \
+  --format=JobID,JobName,AllocTRES,MaxRSS,Elapsed,State,ExitCode
+cat "results/benchmark/backend_ab/$DBSCAN_AB_RUN_ID/job_status.txt"
+tail -F "logs/benchmark/backend_ab/$DBSCAN_AB_RUN_ID/${AB_JOB_ID}.log"
+```
+
+Cada braço grava seu próprio checkpoint em `arms/NOME/`. Depois de todos os
+braços, o wrapper exige exatamente `11 × DBSCAN_AB_REPETICOES` linhas sem erro
+por braço, confirma os backends forçados e a identidade comum da GPU e cria:
+
+```text
+results/benchmark/backend_ab/RUN_ID/ab_manifest.json
+results/benchmark/backend_ab/RUN_ID/source_manifest.json
+results/benchmark/backend_ab/RUN_ID/source_manifest_pre_arms.json
+results/benchmark/backend_ab/RUN_ID/source_manifest_post_arms.json
+results/benchmark/backend_ab/RUN_ID/resultados_brutos_backend_ab.csv
+results/benchmark/backend_ab/RUN_ID/resultados_resumo_backend_ab.csv
+results/benchmark/backend_ab/RUN_ID/corretude_backend_ab.csv
+results/benchmark/backend_ab/RUN_ID/job_status.txt
+results/benchmark/backend_ab/RUN_ID/arms/ARM/resultados_brutos_cuml_justo.csv
+```
+
+O resumo contém a mediana de `total`, `neighborhood`, `graph_or_union` e cuML
+para `multi-minPts`, além do speedup. Antes de publicar esses tempos, o job
+compara as quatro configurações `multi-minPts` de cada braço com `auto`, exige
+máscaras core idênticas e `ARI=AMI=1` e registra cada verificação em
+`corretude_backend_ab.csv`. Reenviar o mesmo `RUN_ID` retoma os checkpoints
+compatíveis. Para economizar tempo após um baseline já registrado,
+`DBSCAN_AB_SKIP_CUML=1` desabilita cuML; preserve a rodada com cuML para a
+comparação final. `DBSCAN_AB_PREFLIGHT=0` deve ser usado somente quando smoke e
+pytest da mesma revisão já estiverem arquivados. Uma GPU diferente pode ser
+usada com `DBSCAN_AB_REQUIRE_A100=0`, mas a rodada deve receber outro `RUN_ID` e
+não pode ser agregada diretamente à medição da A100.
+
+### 9.2 Alternativa avançada: array de shards
 
 O binário CMake deve estar pronto antes do array, para que tarefas concorrentes
 não tentem configurar o mesmo build. O runner pode compilar a implementação
@@ -326,6 +486,8 @@ test -x build/cuml_based_dbscan
 export DBSCAN_RUN_ID="rodada_$(date +%Y%m%d)"
 export DBSCAN_NUM_SHARDS=4
 export DBSCAN_IMPLEMENTATION=all
+export DBSCAN_DISTANCE_BACKEND=auto
+export DBSCAN_GRAPH_BACKEND=auto
 export DBSCAN_DATASETS='dense_blobs_2d,heterogeneous_blobs_2d,spiral_2d'
 export DBSCAN_N_POINTS='4000,16000'
 export DBSCAN_REPETICOES=3
@@ -368,6 +530,8 @@ cd "$REPO_ROOT/cluster_ufv"
 source .venv/bin/activate
 python run_dbscan_cluster.py \
   --implementation "$DBSCAN_IMPLEMENTATION" \
+  --distance-backend "$DBSCAN_DISTANCE_BACKEND" \
+  --graph-backend "$DBSCAN_GRAPH_BACKEND" \
   --output-dir "cuml_based/results/benchmark/${DBSCAN_RUN_ID}" \
   --num-shards "$DBSCAN_NUM_SHARDS" \
   --datasets "$DBSCAN_DATASETS" \
@@ -385,14 +549,16 @@ ausente ou parcial produz saída não zero, em vez de um agregado incompleto.
 ### 10. Retomar uma execução interrompida
 
 Não use `DBSCAN_NO_RESUME=1`. Preserve exatamente `DBSCAN_RUN_ID`,
-`DBSCAN_NUM_SHARDS`, datasets, tamanhos e índices. Por exemplo, para repetir
-somente os shards 1 e 3:
+`DBSCAN_NUM_SHARDS`, `DBSCAN_DISTANCE_BACKEND`, `DBSCAN_GRAPH_BACKEND`,
+datasets, tamanhos e índices.
+Por exemplo, para repetir somente os shards 1 e 3:
 
 ```bash
 cd "$REPO_ROOT/cluster_ufv/cuml_based"
 export DBSCAN_RUN_ID='rodada_20260728'
 export DBSCAN_NUM_SHARDS=4
-# Reexporte também DBSCAN_DATASETS, DBSCAN_N_POINTS e demais parâmetros originais.
+# Reexporte também DBSCAN_DISTANCE_BACKEND, DBSCAN_GRAPH_BACKEND, DBSCAN_DATASETS,
+# DBSCAN_N_POINTS e os demais parâmetros originais.
 
 RESUME_JOB_ID="$(
   sbatch --parsable \
@@ -418,20 +584,17 @@ sacct -j "$RESUME_JOB_ID" \
   --format=JobID,JobName,Elapsed,State,ExitCode
 ```
 
-## Limitações da auditoria
+## Estado ainda pendente
 
-Nenhum job foi submetido durante esta implementação e nenhum benchmark foi
-executado no nó de login. Por isso, permanecem pendentes até a primeira
-execução do `check_cluster_environment.sh` em uma alocação:
+Os jobs históricos desta rodada confirmaram Slurm, módulos, driver, A100,
+memória, compute capability, `nvcc`, Python, CuPy/cuML e os argumentos do site.
+Ainda precisam ser registrados:
 
-- distribuição e versão do Linux;
-- driver NVIDIA;
-- modelo e memória total da GPU;
-- compute capability e `CUDA_ARCH` efetivamente usado;
-- caminho real do `nvcc`;
-- versão exata do Python, CuPy e cuML;
-- partição, QoS, conta e limites vigentes;
-- IDs, estados, logs e resultados de jobs reais.
+- limites máximos vigentes de memória, CPUs, GPUs e tempo;
+- smoke/pytest e ARI/AMI da revisão atual, que inclui cuBLAS, grafo streaming,
+  reutilização monotônica e path compression;
+- job ID, logs e CSVs do benchmark completo atual.
 
-Anexe o `environment.txt` e o `job_status.txt` ao relatório final da execução
-para transformar essas incertezas em fatos reproduzíveis.
+Nenhum benchmark pesado foi executado no nó de login. Anexe o
+`environment.txt`, `pytest.xml`, `job_status.txt` e os CSVs da nova submissão
+ao relatório final.
